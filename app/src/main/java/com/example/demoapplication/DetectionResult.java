@@ -211,7 +211,7 @@ public class DetectionResult extends View {
         jPaintTxt.setStrokeWidth(3);
         jPaintTxt.setStyle(Paint.Style.FILL);
         jPaintTxt.setTextSize(32);
-        canvas.drawText(String.format("%s %d","Count :",jResults.size()), TX +30, TY+35, jPaintTxt);
+        canvas.drawText(String.format("%s %d","Contagem :",jResults.size()), TX +30, TY+35, jPaintTxt);
 
     }
     public void setResults(ArrayList<Result> results){
@@ -221,4 +221,3 @@ public class DetectionResult extends View {
         jResults = results;
     }
 }
-
