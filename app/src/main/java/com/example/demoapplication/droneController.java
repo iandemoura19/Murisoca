@@ -288,3 +288,349 @@ public class droneController extends AppCompatActivity {
                     InetAddress serverAddr = InetAddress.getByName("192.168.10.1");     // set the tello IP address (refer Tello SDK 1.3)
                     byte[] buf = (strCommand).getBytes("UTF-8");             // command needs to be in UTF-8
                     DatagramPacket packet = new DatagramPacket(buf, buf.length,serverAddr, 8889); // crate new datagram packet
+                    udpSocket.send(packet);     // send packets to port 8889
+                    while (run){
+                        byte[] message = new byte[1518];        // create a new byte message (you can change the size)
+                        DatagramPacket rpacket = new DatagramPacket(message,message.length);
+                        Log.i("UDP client: ", "about to wait to receive");
+                        udpSocket.setSoTimeout(2000);           // set a timeout to close the connection
+                        udpSocket.receive(rpacket);             // receive the response packet from tello
+                        String text = new String(message, 0, rpacket.getLength()); // convert the message to text
+                        Log.d("Received text", text);       // display the text as log in Logcat
+                        new Thread(new Runnable() {             // create a new thread to stream tello state
+                            @Override
+                            public void run() {
+                                while (!interrupted()){
+                                    sleep(2000);            // I chose 2 seconds as the delay
+                                    byte[] buf = new byte[0];
+                                    try {
+                                        buf = ("battery?").getBytes("UTF-8");
+                                        DatagramPacket packet = new DatagramPacket(buf, buf.length,serverAddr, 8889);
+                                        udpSocket.send(packet);
+
+                                        DatagramSocket socket = new DatagramSocket(null);   // create a new datagram socket
+                                        socket.setReuseAddress(true);                               // set the reuse
+                                        socket.setBroadcast(true);
+                                        socket.bind(new InetSocketAddress(8890));              // bind to tello state port (refer to SDK 1.3)
+
+                                        byte[] message = new byte[1518];
+                                        DatagramPacket rpacket = new DatagramPacket(message,message.length); //, serverAddr, 8890
+                                        socket.receive(rpacket);
+                                        String text = new String(message, 0, rpacket.getLength());
+                                        Matcher DCML = statePattern.matcher(text);                  // use the regex pattern initiated at the beginning of the code to parse the response from tell drone
+                                        List<String> dec = new ArrayList<String>();                      // parse the response and store it in an array
+                                        while (DCML.find()) {
+                                            dec.add(DCML.group());
+                                        }
+
+                                        Log.d("Battery Charge : ",text+"%");
+                                        telloStateHandler.post(new Runnable() {                     // use the initiated handler to post the tello state output the drone controller UI
+                                            @Override
+                                            public void run() {
+                                                try{
+                                                    jdroneBattery.setText("Bateria: "+ dec.get(10)+"%");
+                                                    if (Integer.parseInt(dec.get(10)) <= 15){
+                                                        jdroneBattery.setBackgroundResource(R.drawable.rounded_corner_red); // if battery percentage is below 15 set the background of text to red
+                                                    }
+                                                    else {
+                                                        jdroneBattery.setBackgroundResource(R.drawable.rounded_corner_green); // else display batter percentage with green background
+                                                    }
+                                                    if (Integer.parseInt(dec.get(10)) != 0){
+                                                        jdroneWIFI.setBackgroundResource(R.drawable.rounded_corner_green);     // if wifi is connected and is active then display with green background
+                                                        jdroneWIFI.setText("WiFi: conectado");
+                                                    }
+                                                    jdroneTOF.setText("TOF: "+dec.get(8)+"cm");
+                                                    jdroneBaro.setText("Baro: "+dec.get(11)+"m");
+                                                    jdroneHeight.setText("Altura: "+dec.get(9));
+                                                    jdroneTemperature.setText("Temp: "+dec.get(7)+"C");
+                                                    jdroneSpeed.setText("Velocidade :"+ Integer.parseInt(dec.get(3)) + Integer.parseInt(dec.get(4)) + Integer.parseInt(dec.get(5))+"cm/s");
+                                                    jdroneAccleration.setText("Aceleração: "+Math.round(Math.sqrt(Math.pow(Double.parseDouble(dec.get(13)),2)+Math.pow(Double.parseDouble(dec.get(14)),2)+Math.pow(Double.parseDouble(dec.get(15)),2)))+"g");
+                                                    // https://physics.stackexchange.com/questions/41653/how-do-i-get-the-total-acceleration-from-3-axes
+                                                    // for calculating acceleration I referred to the above link
+
+                                                    telloStateHandler.removeCallbacks(this);
+
+                                                }catch (Exception e){
+                                                    Log.e("Array out of bounds", "error",e);
+                                                }
+                                            }
+                                        });
+
+                                    } catch (UnsupportedEncodingException e) {
+                                        e.printStackTrace();
+                                    } catch (IOException e) {
+                                        e.printStackTrace();
+                                    }
+
+                                }
+                            }
+                        }).start();
+
+                    }
+
+                } catch (SocketException | UnknownHostException e) {
+                    Log.e("Socket Open:", "Error:", e);
+                }
+                catch (IOException e){
+                    Log.e("IOException","error",e);
+                }
+
+            }
+        }).start();
+    }
+
+    public void videoHandler(final String strCommand, final BlockingQueue frameV) throws IOException { // add this for surfaceView : , Surface surface
+        telloConnect(strCommand);
+
+        BlockingQueue queue = frameV; // create a BlockingQueue since this function creates a thread and outputs a video frame which has to be displayed on the UI thread
+                                      // populating a queue and withdrawing from the queue outside the thread seem to be the best way to get the individual frames.
+        if (strCommand == "streamon"){
+            new Thread(new Runnable() {
+                Boolean streamon = true;    // keeps track if the video stream is on or off
+
+                @Override
+                public void run() {
+                    // SPS and PPS are the golden key (it is like the right combination of keys used to unlock a lock) to decoding the video and displaying the stream
+                    byte[] header_sps = {0, 0, 0, 1, 103, 77, 64, 40, (byte) 149, (byte) 160, 60, 5, (byte) 185}; // the correct SPS NAL
+                    byte[] header_pps = {0, 0, 0, 1, 104, (byte) 238, 56, (byte) 128};  // the correct PPS NAL
+
+                    MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 960, 720); // H.264 is also know as AVC or Advanced Video Coding
+                    format.setByteBuffer("csd-0", ByteBuffer.wrap(header_sps)); // pass the SPS keys
+                    format.setByteBuffer("csd-1", ByteBuffer.wrap(header_pps)); // pass the PPS keys
+                    format.setInteger(MediaFormat.KEY_WIDTH, 960);              // by default the tello outputs 960 x 720 video
+                    format.setInteger(MediaFormat.KEY_HEIGHT, 720);
+                    format.setInteger(MediaFormat.KEY_CAPTURE_RATE,30);         // 25-30 fps is good. Feel free to experiment
+                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible); // the output is a YUV420 format which need to be converted later
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 960 * 720);
+
+                    try {
+                        m_codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);  // initialize the decoder with AVC format.
+                        m_codec.configure(format, null ,null,0); // pass the format configuration to media codec with surface 'null' if you are processing the video for tasks like object detection, if not set to true
+                        startMs = System.currentTimeMillis();   //calculate time to pass to the codec
+                        m_codec.start();
+
+                    } catch (IOException e) {
+                        e.printStackTrace();
+                    }
+
+                    ByteArrayOutputStream output = new ByteArrayOutputStream();  // this is were the data from video stream will be stored before passing it to media codec
+                    DatagramSocket socketVideo = null;
+                    try {
+                        socketVideo = new DatagramSocket(null);     // similar to telloState() we create datagram socket with null parameter for address
+                        socketVideo.setReuseAddress(true);                  // we will be reusing the address
+                        socketVideo.setBroadcast(true);
+                        socketVideo.bind(new InetSocketAddress(11111)); // based on tell SDK 1.3, the port for receiving the video frames is 11111
+
+
+                        byte[] videoBuf = new byte[2048];                   // create an empty byte buffer of size 2018 (you can change the size)
+                        DatagramPacket videoPacket = new DatagramPacket(videoBuf, videoBuf.length); // create a datagram packet
+                        int destPos = 0;
+                        byte[] data_new = new byte[60000]; // 1460 + 3      // create another byte buffer of size 600000
+                        while (streamon) {                                  // infinite loop to continuously receive
+                            socketVideo.receive(videoPacket);               // receive packets from socket
+                            System.arraycopy(videoPacket.getData(), videoPacket.getOffset(), data_new, destPos, videoPacket.getLength());
+                            destPos += videoPacket.getLength();             // get the length of the packet
+                            byte[] pacMan = new byte[videoPacket.getLength()]; // create a temporary byte buffer with the received packet size
+                            System.arraycopy(videoPacket.getData(), videoPacket.getOffset(), pacMan, 0, videoPacket.getLength());
+                            int len = videoPacket.getLength();
+                            output.write(pacMan);
+                            if (len < 1460) {                               // generally, each frame of video from tello is 1460 bytes in size, with the ending frame that is usually less than <1460 bytes which indicate end of a sequence
+                                destPos=0;
+                                byte[] data = output.toByteArray();         // one the stream reaches the end of sequence, the entire byte array containing one complete frame is passed to data and the output variable is reset to receive newer frames
+                                output.reset();                             // reset to receive newer frame
+                                output.flush();
+                                output.close();                             // close
+                                int inputIndex = m_codec.dequeueInputBuffer(-1); // dosen't matter of its -1 of 10000
+                                if (inputIndex >= 0) {
+                                    ByteBuffer buffer = m_codec.getInputBuffer(inputIndex);
+                                    if (buffer != null){
+                                        buffer.clear(); // exp
+                                        buffer.put(data); //  Caused by: java.lang.NullPointerException: Attempt to get length of null array // if nothing else pass: data
+                                        // if you change buffer.put also change queueInputBuffer 3rd prameter (lenth of passed byffer array)
+                                        long presentationTimeUs = System.currentTimeMillis() - startMs;
+                                        m_codec.queueInputBuffer(inputIndex, 0, data.length, presentationTimeUs, 0);  // MediaCodec.BUFFER_FLAG_END_OF_STREAM -> produce green screen // MediaCodec.BUFFER_FLAG_KEY_FRAME and 0 works too // MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                                    }
+                                }
+
+                                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                                int outputIndex = m_codec.dequeueOutputBuffer(info, 100); // set it back to 0 if there is error associate with this change in value
+
+                                if (outputIndex >= 0){
+
+                                    if (!detectionFlag){
+                                        m_codec.releaseOutputBuffer(outputIndex, false); // true if the surfaceView is available
+                                    }
+
+                                    else if (detectionFlag){
+                                        try {
+                                            Image image = m_codec.getOutputImage(outputIndex); // store the decoded (decoded by Mediacodec) data to Image format
+                                            Bitmap BM = imgToBM(image);                        // convert from image format to BitMap format
+                                            try {
+                                                if (!queue.isEmpty()){
+                                                    queue.clear();
+                                                }
+                                                queue.put(BM);                                 // pass the data to the queue created earlier
+                                            } catch (InterruptedException e) {
+                                                e.printStackTrace();
+                                            }
+                                        } catch (Exception e) {
+                                            e.printStackTrace();
+                                        }
+                                        m_codec.releaseOutputBuffer(outputIndex, false); // true if the surface is available
+                                    }
+                                }
+                            } // end of if to send full frame
+                        }
+                    } catch (SocketException socketException) {
+                        socketException.printStackTrace();
+                    } catch (IOException ioException) {
+                        ioException.printStackTrace();
+                    }
+                }
+            }).start();
+
+        }
+        if (strCommand == "streamoff"){
+            Log.d("Codec State","stopped and released called...");
+            m_codec.stop();         // stop and release the codec
+            m_codec.release();
+        }
+
+    }
+
+    private Bitmap imgToBM(Image image){        // convert from Image to Bitmap format for neural network processing.
+        Image.Plane[] p = image.getPlanes();
+        ByteBuffer y = p[0].getBuffer();
+        ByteBuffer u = p[1].getBuffer();
+        ByteBuffer v = p[2].getBuffer();
+
+        int ySz = y.remaining();
+        int uSz = u.remaining();
+        int vSz = v.remaining();
+
+        byte[] jm8 = new byte[ySz + uSz + vSz];
+        y.get(jm8, 0, ySz);
+        v.get(jm8, ySz, vSz);
+        u.get(jm8, ySz + vSz, uSz);
+
+        YuvImage yuvImage = new YuvImage(jm8, ImageFormat.NV21, image.getWidth(), image.getHeight(), null);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        yuvImage.compressToJpeg(new Rect(0,0, yuvImage.getWidth(), yuvImage.getHeight()), 75, out);
+        byte[] imgBytes = out.toByteArray();
+        return BitmapFactory.decodeByteArray(imgBytes, 0 , imgBytes.length);
+    }
+
+    public class displayBitmap implements Runnable{
+
+        protected BlockingQueue displayQueue;       // create a blocking queue to get the data from queue
+        protected Bitmap displayBitmap_;             // create a bitmap variable for displaying bitmap
+
+        public displayBitmap(BlockingQueue displayQueue_){
+            this.displayQueue = displayQueue_;
+        }
+
+        @Override
+        public void run(){
+
+            while (true){
+                try {
+                    displayBitmap_ = (Bitmap) displayQueue.take();           // take data (video frame) from blocking queue
+                    displayQueue.clear();                                   // clear the queue after taking
+                    if (displayQueue != null){
+                        runOnUiThread(() -> {                               // needs to be on UI thread
+                            bitImageView.setImageBitmap(displayBitmap_);     // set the bitmap to current frame in the queue
+                            bitImageView.invalidate();
+                        });
+                    }
+                } catch (InterruptedException e) {
+                    e.printStackTrace();
+                }
+            }
+        }
+    }   // end of displayBitmap
+
+    public class objectDetectionThread implements Runnable{
+
+        private Bitmap threadBM;                            // create a bitmap variable
+        private volatile ArrayList results;                 // create an array list to store the object detection result
+        protected BlockingQueue threadFrame = null;         // blocking queue variable to take the data from blocking queue
+
+        public  objectDetectionThread(BlockingQueue consumerQueue){
+            this.threadFrame = consumerQueue;               // retrieve element from queue
+        }
+
+        @WorkerThread
+        @Nullable
+        public void run(){
+            while (true){
+                try {
+                    threadBM = (Bitmap) threadFrame.take();
+                    threadFrame.clear();                    // clear queue after getting the frame
+                    analyseImage(threadBM);                 // function that will analyze the image for object detection
+                    sleep(250);                         // change to 1000 if error arises
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            }
+        }
+        public ArrayList getValue(){
+            return results;
+        }
+    }   // end of objectDetectionThread function
+
+    static class ResA{
+        private final ArrayList<Result> jResults;
+        public ResA(ArrayList<Result> results){
+            jResults = results;
+        }
+    }
+
+    @WorkerThread
+    @Nullable
+    protected droneController.ResA analyseImage(Bitmap BMtest){
+        try {
+            if (jMod == null){
+                jMod = LiteModuleLoader.load(droneController.assetFilePath(getApplicationContext(),"yolov5s.torchscript.ptl"));        // load pre-trained pytorch module from the assets folder
+                BufferedReader br = new BufferedReader(new InputStreamReader(getAssets().open("classes.txt")));                       // similarly load the classes.txt from assets
+                String line;
+                List<String> classes = new ArrayList<>();
+                while ((line = br.readLine()) != null) {
+                    classes.add(line);
+                }
+                ImageProcessing.jClasses = new String[classes.size()];
+                classes.toArray(ImageProcessing.jClasses);
+            }
+        }catch (IOException e){
+            Log.e("Object detection: ", "Unable to load model...");
+            return null;
+        }
+
+        Matrix M = new Matrix();
+//        M.postRotate(90.0f);
+        BMtest = Bitmap.createBitmap(BMtest, 0,0, BMtest.getWidth(), BMtest.getHeight(), M, true);
+        Bitmap resizedBM = Bitmap.createScaledBitmap(BMtest, ImageProcessing.jInputW, ImageProcessing.jInputH, true); // crate a bitmap of 640x640 dimension
+
+        // DL model inference starts here
+        final Tensor inputTensor = TensorImageUtils.bitmapToFloat32Tensor(resizedBM, ImageProcessing.NO_MEAN_RGB, ImageProcessing.NO_STD_RGB);
+        IValue[] oTuple = jMod.forward(IValue.from(inputTensor)).toTuple();
+        final Tensor oTensor = oTuple[0].toTensor();
+        final float[] O = oTensor.getDataAsFloatArray();
+
+        float imSX = (float)BMtest.getWidth() / ImageProcessing.jInputW;
+        float imSY = (float)BMtest.getHeight() / ImageProcessing.jInputH;
+        float ivSX = (float)jResults.getWidth() /BMtest.getWidth();
+        float ivSY = (float)jResults.getHeight() /BMtest.getHeight();
+
+        final ArrayList<Result> results = ImageProcessing.outputsNMSFilter(O, rtThreshold, imSX, imSY, ivSX, ivSY, 0, 0);
+        int listSize =results.size();
+        if (results != null){
+            runOnUiThread(() -> {
+                droneObjectCount.setText(listSize+"");
+                jResults.setResults(results);
+                jResults.invalidate();
+            });
+        }
+        return  new droneController.ResA(results);
+
+    }
+}
